@@ -11,11 +11,15 @@ import {
   type TransactionPolicyEnv,
 } from "./policy.js";
 import {
+  auditEvent,
   createOperation,
   digestInput,
-  findOperationByIdempotency,
+  evaluateIdempotency,
+  failOperation,
+  reconcileOperation,
   storeOperation,
   transitionOperation,
+  type AuditEvent,
   type OperationAction,
   type OperationRecord,
   type OperationStatus,
@@ -36,6 +40,11 @@ export interface Env extends TransactionPolicyEnv {
   SIGNER_PRIVATE_KEY: string;
   BUILDER_CODE: string;
   MCP_OBJECT: DurableObjectNamespace;
+  ACP_ACTOR_ID?: string;
+  ACP_TENANT_ID?: string;
+  ACP_ENVIRONMENT?: string;
+  DECISION_LOG_URL?: string;
+  DECISION_LOG_API_KEY?: string;
 }
 
 // Persistent state in the Durable Object's SQLite storage
@@ -46,6 +55,7 @@ type AgentState = {
   dailyResetAt: string | null;
   agentStarted: boolean;
   operations: Record<string, OperationRecord>;
+  auditOutbox: Record<string, AuditEvent>;
 };
 
 const BASE_SEPOLIA_CHAIN_ID = 84532;
@@ -60,6 +70,7 @@ export class AcpBridgeAgent extends McpAgent<Env, AgentState> {
     dailyResetAt: null,
     agentStarted: false,
     operations: {},
+    auditOutbox: {},
   };
 
   // Lazily-initialized ACP agent — persists across requests within the DO lifecycle
@@ -83,46 +94,93 @@ export class AcpBridgeAgent extends McpAgent<Env, AgentState> {
     return this.acpAgent;
   }
 
-  private async beginOperation(input: {
-    traceId: string;
-    idempotencyKey: string;
-    action: OperationAction;
-    jobId?: string;
-    payload: unknown;
-  }): Promise<{ operation: OperationRecord; replayed: boolean }> {
-    const existing = findOperationByIdempotency(this.state.operations, input.action, input.idempotencyKey);
-    if (existing) return { operation: existing, replayed: true };
+  private actorId(): string { return this.env.ACP_ACTOR_ID || "system"; }
+  private tenantId(): string { return this.env.ACP_TENANT_ID || "default"; }
+  private environment(): string { return this.env.ACP_ENVIRONMENT || (this.env.ACP_EXECUTION_MODE === "execute" ? "testnet" : "observation"); }
 
-    const operation = createOperation({
-      traceId: input.traceId,
-      idempotencyKey: input.idempotencyKey,
-      action: input.action,
-      environment: this.env.ACP_EXECUTION_MODE === "execute" ? "testnet" : "observation",
-      policyVersion: this.env.ACP_POLICY_VERSION,
-      jobId: input.jobId,
-      inputDigest: await digestInput(input.payload),
-    });
-    this.setState({ operations: storeOperation(this.state.operations, operation) });
-    return { operation, replayed: false };
+  private enqueueAudit(operation: OperationRecord, previousStatus: OperationStatus | null, reasonCode: string | null = null): AuditEvent {
+    const event = auditEvent(operation, previousStatus, reasonCode);
+    this.setState({ auditOutbox: { ...this.state.auditOutbox, [event.event_id]: event } });
+    // Audit transport is deliberately best-effort: a failure stays queued and must never repeat an ACP action.
+    void this.deliverAudit(event);
+    return event;
   }
 
-  private updateOperation(
-    operationId: string,
-    status: OperationStatus,
-    update: { externalReference?: string; note?: string; jobId?: string } = {}
-  ): OperationRecord {
+  private async deliverAudit(event: AuditEvent): Promise<boolean> {
+    if (!this.env.DECISION_LOG_URL || !this.env.DECISION_LOG_API_KEY) return false;
+    try {
+      const response = await fetch(this.env.DECISION_LOG_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Authorization": `Bearer ${this.env.DECISION_LOG_API_KEY}` },
+        body: JSON.stringify({
+          agent_id: "acp-bridge",
+          session_id: event.operation_id,
+          trace_id: event.trace_id,
+          tool_name: "acp_lifecycle",
+          input: { previous_status: event.previous_status, input_digest: event.input_digest },
+          output: { status: event.status, external_reference: event.external_reference },
+          reasoning: null,
+          result_status: event.status === "failed" || event.status === "ambiguous" ? "error" : "success",
+          duration_ms: 0,
+          metadata: { event_id: event.event_id, operation_id: event.operation_id, operation_status: event.status, reason_code: event.reason_code, tenant_id: event.tenant_id, actor_id: event.actor_id, policy_version: event.policy_version },
+        }),
+      });
+      if (!response.ok) return false;
+      const { [event.event_id]: _, ...remaining } = this.state.auditOutbox;
+      this.setState({ auditOutbox: remaining });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async beginOperation(input: {
+    traceId: string; idempotencyKey: string; action: OperationAction; jobId?: string; payload: unknown;
+  }): Promise<{ operation: OperationRecord; replayed: boolean; conflict: boolean }> {
+    const inputDigest = await digestInput(input.payload);
+    const decision = evaluateIdempotency(this.state.operations, {
+      actorId: this.actorId(), tenantId: this.tenantId(), action: input.action, idempotencyKey: input.idempotencyKey,
+      traceId: input.traceId, inputDigest, jobId: input.jobId,
+    });
+    if (decision.kind === "replay") return { operation: decision.operation, replayed: true, conflict: false };
+    if (decision.kind === "conflict") return { operation: decision.operation, replayed: false, conflict: true };
+
+    const operation = createOperation({
+      traceId: input.traceId, idempotencyKey: input.idempotencyKey, action: input.action, environment: this.environment(),
+      policyVersion: this.env.ACP_POLICY_VERSION, jobId: input.jobId, inputDigest, actorId: this.actorId(), tenantId: this.tenantId(),
+    });
+    this.setState({ operations: storeOperation(this.state.operations, operation) });
+    this.enqueueAudit(operation, null, "requested");
+    return { operation, replayed: false, conflict: false };
+  }
+
+  private updateOperation(operationId: string, status: OperationStatus, update: { externalReference?: string; note?: string; jobId?: string } = {}, reasonCode: string | null = null): OperationRecord {
     const existing = this.state.operations[operationId];
     if (!existing) throw new Error(`Unknown operation ${operationId}.`);
     const next = transitionOperation(existing, status, update);
     this.setState({ operations: storeOperation(this.state.operations, next) });
+    this.enqueueAudit(next, existing.status, reasonCode);
     return next;
   }
 
-  private operationResponse(operation: OperationRecord, message: string, isError = false) {
+  private failOperation(operation: OperationRecord, category: Parameters<typeof failOperation>[1]["category"], code: string, message: string): OperationRecord {
+    const next = failOperation(operation, { category, code, message });
+    this.setState({ operations: storeOperation(this.state.operations, next) });
+    this.enqueueAudit(next, operation.status, code);
+    return next;
+  }
+
+  private operationResponse(operation: OperationRecord, message: string, isError = false, code?: string) {
     return {
-      content: [{ type: "text" as const, text: `${message}\nTrace: ${operation.trace_id}\nOperation: ${operation.operation_id}\nStatus: ${operation.status}` }],
+      content: [{ type: "text" as const, text: `${message}\nCode: ${code || "operation_update"}\nTrace: ${operation.trace_id}\nOperation: ${operation.operation_id}\nStatus: ${operation.status}` }],
       ...(isError ? { isError: true } : {}),
     };
+  }
+
+  private formatOperationError(error: unknown, operation?: OperationRecord) {
+    const message = safeErrorMessage(error);
+    console.error("[acp-bridge] operation failed", error);
+    return operation ? this.operationResponse(operation, message, true, operation.failure?.code || "operation_error") : this.formatError(error);
   }
 
   async init() {
@@ -153,6 +211,7 @@ export class AcpBridgeAgent extends McpAgent<Env, AgentState> {
             payload: { offeringName, providerAddress, requirementData, evaluatorAddress },
           });
           operation = started.operation;
+          if (started.conflict) return this.operationResponse(operation, "Idempotency conflict: the key is already bound to a different trace, job, or canonical input.", true, "idempotency_conflict");
           if (started.replayed) return this.operationResponse(operation, "Returning existing job-creation operation for this idempotency key.");
           operation = this.updateOperation(operation.operation_id, "submitted", { note: "Job creation submitted to ACP." });
 
@@ -166,8 +225,8 @@ export class AcpBridgeAgent extends McpAgent<Env, AgentState> {
           operation = this.updateOperation(operation.operation_id, "confirmed", { externalReference: String(jobId), jobId, note: "ACP job created." });
           return this.operationResponse(operation, `Job created on Base Sepolia. Job ID: ${jobId}.`);
         } catch (error) {
-          if (operation?.status === "submitted") operation = this.updateOperation(operation.operation_id, "ambiguous", { note: "Job creation outcome requires reconciliation." });
-          return this.formatError(error);
+          if (operation?.status === "submitted") operation = this.updateOperation(operation.operation_id, "ambiguous", { note: "Job creation outcome requires reconciliation." }, "external_uncertain");
+          return this.formatOperationError(error, operation);
         }
       }
     );
@@ -185,27 +244,23 @@ export class AcpBridgeAgent extends McpAgent<Env, AgentState> {
       async ({ jobId, amount, traceId, idempotencyKey }) => {
         let operation: OperationRecord | undefined;
         try {
+          const started = await this.beginOperation({ traceId, idempotencyKey, action: "propose_budget", jobId, payload: { jobId, amount } });
+          operation = started.operation;
+          if (started.conflict) return this.operationResponse(operation, "Idempotency conflict: the key is already bound to a different trace, job, or canonical input.", true, "idempotency_conflict");
+          if (started.replayed) return this.operationResponse(operation, "Returning existing budget-proposal operation for this idempotency key.");
           const agent = await this.getAcpAgent();
           const session = agent.getSession(BASE_SEPOLIA_CHAIN_ID, jobId);
 
           if (!session) {
-            return {
-              content: [{ type: "text", text: `No active session for job ${jobId}. Create the job first.` }],
-              isError: true,
-            };
+            operation = this.failOperation(operation, "precondition_failed", "session_missing", `No active session for job ${jobId}. Create the job first.`);
+            return this.operationResponse(operation, operation.failure!.message, true, operation.failure!.code);
           }
 
           const tools = session.availableTools();
           if (!tools.some((t: AcpTool) => t.name === "setBudget")) {
-            return {
-              content: [{ type: "text", text: "Cannot set budget: agent is not the Client or job is past the budget phase." }],
-              isError: true,
-            };
+            operation = this.failOperation(operation, "precondition_failed", "budget_phase_unavailable", "Cannot set budget: agent is not the Client or job is past the budget phase.");
+            return this.operationResponse(operation, operation.failure!.message, true, operation.failure!.code);
           }
-
-          const started = await this.beginOperation({ traceId, idempotencyKey, action: "propose_budget", jobId, payload: { jobId, amount } });
-          operation = started.operation;
-          if (started.replayed) return this.operationResponse(operation, "Returning existing budget-proposal operation for this idempotency key.");
 
           // Reserve before the external call; an indeterminate provider response stays reserved.
           const stateBeforeReservation = this.state;
@@ -219,11 +274,11 @@ export class AcpBridgeAgent extends McpAgent<Env, AgentState> {
             operation = this.updateOperation(operation.operation_id, "confirmed", { note: `Budget of ${amount} USDC proposed.` });
             return this.operationResponse(operation, `Budget of ${amount} USDC proposed for job ${jobId}.`);
           } catch (error) {
-            operation = this.updateOperation(operation.operation_id, "ambiguous", { note: "Budget proposal outcome requires reconciliation; reserve remains held." });
+            operation = this.updateOperation(operation.operation_id, "ambiguous", { note: "Budget proposal outcome requires reconciliation; reserve remains held." }, "external_uncertain");
             throw error;
           }
         } catch (error) {
-          return this.formatError(error);
+          return this.formatOperationError(error, operation);
         }
       }
     );
@@ -241,27 +296,23 @@ export class AcpBridgeAgent extends McpAgent<Env, AgentState> {
       async ({ jobId, traceId, idempotencyKey, approvalCode }) => {
         let operation: OperationRecord | undefined;
         try {
+          const started = await this.beginOperation({ traceId, idempotencyKey, action: "fund_escrow", jobId, payload: { jobId } });
+          operation = started.operation;
+          if (started.conflict) return this.operationResponse(operation, "Idempotency conflict: the key is already bound to a different trace, job, or canonical input.", true, "idempotency_conflict");
+          if (started.replayed) return this.operationResponse(operation, "Returning existing escrow-funding operation for this idempotency key.");
           const agent = await this.getAcpAgent();
           const session = agent.getSession(BASE_SEPOLIA_CHAIN_ID, jobId);
 
           if (!session) {
-            return {
-              content: [{ type: "text", text: `No active session for job ${jobId}.` }],
-              isError: true,
-            };
+            operation = this.failOperation(operation, "precondition_failed", "session_missing", `No active session for job ${jobId}.`);
+            return this.operationResponse(operation, operation.failure!.message, true, operation.failure!.code);
           }
 
           const tools = session.availableTools();
           if (!tools.some((t: AcpTool) => t.name === "fund")) {
-            return {
-              content: [{ type: "text", text: "Cannot fund: agent is not the Client or job is not in Budget Set state." }],
-              isError: true,
-            };
+            operation = this.failOperation(operation, "precondition_failed", "funding_phase_unavailable", "Cannot fund: agent is not the Client or job is not in Budget Set state.");
+            return this.operationResponse(operation, operation.failure!.message, true, operation.failure!.code);
           }
-
-          const started = await this.beginOperation({ traceId, idempotencyKey, action: "fund_escrow", jobId, payload: { jobId } });
-          operation = started.operation;
-          if (started.replayed) return this.operationResponse(operation, "Returning existing escrow-funding operation for this idempotency key.");
           operation = this.updateOperation(operation.operation_id, "awaiting_approval", { note: "Escrow funding awaiting operator approval." });
 
           requireSettlementApproval(this.env, approvalCode, "fund");
@@ -271,9 +322,9 @@ export class AcpBridgeAgent extends McpAgent<Env, AgentState> {
           operation = this.updateOperation(operation.operation_id, "confirmed", { note: "Escrow funding confirmed." });
           return this.operationResponse(operation, `Escrow funded for job ${jobId}. USDC locked in escrow contract.`);
         } catch (error) {
-          if (operation?.status === "awaiting_approval") operation = this.updateOperation(operation.operation_id, "failed", { note: "Escrow funding was not approved." });
-          else if (operation?.status === "submitted") operation = this.updateOperation(operation.operation_id, "ambiguous", { note: "Escrow funding outcome requires reconciliation." });
-          return this.formatError(error);
+          if (operation?.status === "awaiting_approval") operation = this.failOperation(operation, "policy_denied", "approval_denied", "Escrow funding was not approved.");
+          else if (operation?.status === "submitted") operation = this.updateOperation(operation.operation_id, "ambiguous", { note: "Escrow funding outcome requires reconciliation." }, "external_uncertain");
+          return this.formatOperationError(error, operation);
         }
       }
     );
@@ -291,35 +342,31 @@ export class AcpBridgeAgent extends McpAgent<Env, AgentState> {
       async ({ jobId, deliverableUri, traceId, idempotencyKey }) => {
         let operation: OperationRecord | undefined;
         try {
+          const started = await this.beginOperation({ traceId, idempotencyKey, action: "submit_deliverable", jobId, payload: { jobId, deliverableUri } });
+          operation = started.operation;
+          if (started.conflict) return this.operationResponse(operation, "Idempotency conflict: the key is already bound to a different trace, job, or canonical input.", true, "idempotency_conflict");
+          if (started.replayed) return this.operationResponse(operation, "Returning existing deliverable-submission operation for this idempotency key.");
           const agent = await this.getAcpAgent();
           const session = agent.getSession(BASE_SEPOLIA_CHAIN_ID, jobId);
 
           if (!session) {
-            return {
-              content: [{ type: "text", text: `No active session for job ${jobId}.` }],
-              isError: true,
-            };
+            operation = this.failOperation(operation, "precondition_failed", "session_missing", `No active session for job ${jobId}.`);
+            return this.operationResponse(operation, operation.failure!.message, true, operation.failure!.code);
           }
 
           const tools = session.availableTools();
           if (!tools.some((t: AcpTool) => t.name === "submit")) {
-            return {
-              content: [{ type: "text", text: "Cannot submit: agent is not the Provider or job is not in Funded state." }],
-              isError: true,
-            };
+            operation = this.failOperation(operation, "precondition_failed", "submission_phase_unavailable", "Cannot submit: agent is not the Provider or job is not in Funded state.");
+            return this.operationResponse(operation, operation.failure!.message, true, operation.failure!.code);
           }
-
-          const started = await this.beginOperation({ traceId, idempotencyKey, action: "submit_deliverable", jobId, payload: { jobId, deliverableUri } });
-          operation = started.operation;
-          if (started.replayed) return this.operationResponse(operation, "Returning existing deliverable-submission operation for this idempotency key.");
           operation = this.updateOperation(operation.operation_id, "submitted", { note: "Deliverable submission sent to ACP." });
           await session.submit(deliverableUri);
           this.setState({ nonce: this.state.nonce + 1 });
           operation = this.updateOperation(operation.operation_id, "confirmed", { externalReference: deliverableUri, note: "Deliverable submission confirmed." });
           return this.operationResponse(operation, `Deliverable submitted for job ${jobId}: ${deliverableUri}`);
         } catch (error) {
-          if (operation?.status === "submitted") operation = this.updateOperation(operation.operation_id, "ambiguous", { note: "Deliverable submission outcome requires reconciliation." });
-          return this.formatError(error);
+          if (operation?.status === "submitted") operation = this.updateOperation(operation.operation_id, "ambiguous", { note: "Deliverable submission outcome requires reconciliation." }, "external_uncertain");
+          return this.formatOperationError(error, operation);
         }
       }
     );
@@ -339,34 +386,26 @@ export class AcpBridgeAgent extends McpAgent<Env, AgentState> {
       async ({ jobId, approve, reason, traceId, idempotencyKey, approvalCode }) => {
         let operation: OperationRecord | undefined;
         try {
+          const started = await this.beginOperation({ traceId, idempotencyKey, action: "evaluate_job", jobId, payload: { jobId, approve, reason } });
+          operation = started.operation;
+          if (started.conflict) return this.operationResponse(operation, "Idempotency conflict: the key is already bound to a different trace, job, or canonical input.", true, "idempotency_conflict");
+          if (started.replayed) return this.operationResponse(operation, "Returning existing evaluation operation for this idempotency key.");
           const agent = await this.getAcpAgent();
           const session = agent.getSession(BASE_SEPOLIA_CHAIN_ID, jobId);
 
           if (!session) {
-            return {
-              content: [{ type: "text", text: `No active session for job ${jobId}.` }],
-              isError: true,
-            };
+            operation = this.failOperation(operation, "precondition_failed", "session_missing", `No active session for job ${jobId}.`);
+            return this.operationResponse(operation, operation.failure!.message, true, operation.failure!.code);
           }
 
           const tools = session.availableTools();
           const requiredTool = approve ? "complete" : "reject";
 
           if (!tools.some((t: AcpTool) => t.name === requiredTool)) {
-            return {
-              content: [
-                {
-                  type: "text",
-                  text: `Cannot ${requiredTool}: agent is not the Evaluator or job is not in Submitted state.`,
-                },
-              ],
-              isError: true,
-            };
+            operation = this.failOperation(operation, "precondition_failed", "evaluation_phase_unavailable", `Cannot ${requiredTool}: agent is not the Evaluator or job is not in Submitted state.`);
+            return this.operationResponse(operation, operation.failure!.message, true, operation.failure!.code);
           }
 
-          const started = await this.beginOperation({ traceId, idempotencyKey, action: "evaluate_job", jobId, payload: { jobId, approve, reason } });
-          operation = started.operation;
-          if (started.replayed) return this.operationResponse(operation, "Returning existing evaluation operation for this idempotency key.");
           operation = this.updateOperation(operation.operation_id, "awaiting_approval", { note: "Settlement-sensitive evaluation awaiting operator approval." });
 
           requireSettlementApproval(this.env, approvalCode, approve ? "complete" : "reject");
@@ -379,9 +418,9 @@ export class AcpBridgeAgent extends McpAgent<Env, AgentState> {
           const action = approve ? "completed (escrow released to Provider)" : "rejected (escrow refunded to Client)";
           return this.operationResponse(operation, `Job ${jobId} ${action}. Reason: ${reason}`);
         } catch (error) {
-          if (operation?.status === "awaiting_approval") operation = this.updateOperation(operation.operation_id, "failed", { note: "Evaluation was not approved." });
-          else if (operation?.status === "submitted") operation = this.updateOperation(operation.operation_id, "ambiguous", { note: "Evaluation outcome requires reconciliation." });
-          return this.formatError(error);
+          if (operation?.status === "awaiting_approval") operation = this.failOperation(operation, "policy_denied", "approval_denied", "Evaluation was not approved.");
+          else if (operation?.status === "submitted") operation = this.updateOperation(operation.operation_id, "ambiguous", { note: "Evaluation outcome requires reconciliation." }, "external_uncertain");
+          return this.formatOperationError(error, operation);
         }
       }
     );
@@ -397,6 +436,43 @@ export class AcpBridgeAgent extends McpAgent<Env, AgentState> {
           return { content: [{ type: "text" as const, text: "Operation record was not found or has aged out of the bounded local history." }], isError: true };
         }
         return { content: [{ type: "text" as const, text: JSON.stringify(operation, null, 2) }] };
+      }
+    );
+
+    // ─── acp_reconcile_operation ───
+    this.server.tool(
+      "acp_reconcile_operation",
+      "Records an operator-reviewed reconciliation for an ambiguous ACP operation. This tool does not submit an ACP transaction.",
+      {
+        operationId: z.string().trim().regex(/^op_[A-Za-z0-9]{16,128}$/, "Expected an operation ID with the op_ prefix."),
+        outcome: z.enum(["confirmed", "failed"]),
+        evidenceReference: z.string().trim().min(3).max(2_048).regex(/^[-A-Za-z0-9._:@/]+$/, "Evidence reference contains unsupported characters."),
+        note: z.string().trim().min(3).max(1_000).optional(),
+      },
+      async ({ operationId, outcome, evidenceReference, note }) => {
+        try {
+          const existing = this.state.operations[operationId];
+          if (!existing) return { content: [{ type: "text" as const, text: "Operation record was not found." }], isError: true };
+          const reconciled = reconcileOperation(existing, { outcome, resolverId: this.actorId(), evidenceReference, note });
+          this.setState({ operations: storeOperation(this.state.operations, reconciled) });
+          this.enqueueAudit(reconciled, existing.status, `reconciled_${outcome}`);
+          return this.operationResponse(reconciled, `Operation reconciled as ${outcome}.`);
+        } catch (error) {
+          return this.formatOperationError(error, this.state.operations[operationId]);
+        }
+      }
+    );
+
+    // ─── acp_flush_audit_outbox ───
+    this.server.tool(
+      "acp_flush_audit_outbox",
+      "Retries delivery of queued, redacted lifecycle audit events. This tool does not submit an ACP transaction.",
+      { maxEvents: z.number().int().min(1).max(100).optional() },
+      async ({ maxEvents }) => {
+        const events = Object.values(this.state.auditOutbox).slice(0, maxEvents ?? 25);
+        let delivered = 0;
+        for (const event of events) if (await this.deliverAudit(event)) delivered += 1;
+        return { content: [{ type: "text" as const, text: `Audit delivery attempted for ${events.length} event(s); delivered=${delivered}; queued=${Object.keys(this.state.auditOutbox).length}.` }] };
       }
     );
 
