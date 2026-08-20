@@ -3,6 +3,15 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { baseSepolia } from "viem/chains";
 import {
+  acpInput,
+  requireAllowlistedAddress,
+  requireSettlementApproval,
+  reserveBudget,
+  rollbackBudget,
+  safeErrorMessage,
+  type TransactionPolicyEnv,
+} from "./policy.js";
+import {
   AcpAgent,
   PrivyAlchemyEvmProviderAdapter,
   AssetToken,
@@ -10,7 +19,7 @@ import {
 } from "@virtuals-protocol/acp-node-v2";
 
 // Environment — secrets from `wrangler secret put`, DO binding from wrangler.jsonc
-export interface Env {
+export interface Env extends TransactionPolicyEnv {
   AGENT_WALLET_ADDRESS: string;
   AGENT_PRIVATE_KEY: string;
   RPC_ENDPOINT_URL: string;
@@ -29,7 +38,6 @@ type AgentState = {
   agentStarted: boolean;
 };
 
-const DAILY_SPENDING_LIMIT = 100; // USDC
 const BASE_SEPOLIA_CHAIN_ID = 84532;
 
 export class AcpBridgeAgent extends McpAgent<Env, AgentState> {
@@ -70,18 +78,19 @@ export class AcpBridgeAgent extends McpAgent<Env, AgentState> {
       "acp_create_job_by_name",
       "Creates a new ACP job by offering name on Base Sepolia. Returns the on-chain job ID.",
       {
-        offeringName: z.string().describe("The offering name to create a job for"),
-        providerAddress: z.string().describe("The provider's EVM address (0x...)"),
-        requirementData: z.string().describe("Job requirement data as a JSON string"),
-        evaluatorAddress: z
-          .string()
+        offeringName: acpInput.offeringName.describe("The offering name to create a job for"),
+        providerAddress: acpInput.address.describe("The provider's EVM address (0x...)"),
+        requirementData: acpInput.requirementData.describe("Job requirement data as a JSON string"),
+        evaluatorAddress: acpInput.address
           .optional()
-          .describe("Evaluator's EVM address. Omit for skip-evaluation (auto-complete on submit)."),
+          .describe("Evaluator EVM address. Omit only where auto-completion is explicitly permitted."),
       },
       async ({ offeringName, providerAddress, requirementData, evaluatorAddress }) => {
         try {
-          const limitError = this.checkDailyLimit();
-          if (limitError) return limitError;
+          requireAllowlistedAddress(providerAddress, this.env.ACP_ALLOWED_PROVIDER_ADDRESSES, "provider");
+          if (evaluatorAddress) {
+            requireAllowlistedAddress(evaluatorAddress, this.env.ACP_ALLOWED_EVALUATOR_ADDRESSES, "evaluator");
+          }
 
           const agent = await this.getAcpAgent();
 
@@ -124,14 +133,11 @@ export class AcpBridgeAgent extends McpAgent<Env, AgentState> {
       "acp_propose_budget",
       "Proposes a budget for an ACP job in USDC. Must be called by the Client before funding.",
       {
-        jobId: z.string().describe("The unique on-chain ID of the job"),
-        amount: z.number().describe("Budget amount in USDC"),
+        jobId: acpInput.jobId.describe("The unique on-chain ID of the job"),
+        amount: acpInput.amount.describe("Budget amount in USDC"),
       },
       async ({ jobId, amount }) => {
         try {
-          const limitError = this.checkDailyLimit();
-          if (limitError) return limitError;
-
           const agent = await this.getAcpAgent();
           const session = agent.getSession(BASE_SEPOLIA_CHAIN_ID, jobId);
 
@@ -150,13 +156,21 @@ export class AcpBridgeAgent extends McpAgent<Env, AgentState> {
             };
           }
 
-          const budget = AssetToken.usdc(amount, BASE_SEPOLIA_CHAIN_ID);
-          await session.setBudget(budget);
+          // Reserve first so an oversized request cannot pass by checking only
+          // historical spending. Durable Object state serializes this update.
+          const stateBeforeReservation = this.state;
+          const reservedState = reserveBudget(stateBeforeReservation, amount, this.env);
+          this.setState({ ...reservedState, nonce: stateBeforeReservation.nonce + 1 });
 
-          this.setState({
-            dailySpent: this.state.dailySpent + amount,
-            nonce: this.state.nonce + 1,
-          });
+          try {
+            const budget = AssetToken.usdc(amount, BASE_SEPOLIA_CHAIN_ID);
+            await session.setBudget(budget);
+          } catch (error) {
+            // A definite provider failure can release the reserve. Ambiguous
+            // network outcomes remain reserved until reconciliation.
+            this.setState({ ...rollbackBudget(reservedState, amount), nonce: this.state.nonce + 1 });
+            throw error;
+          }
 
           return {
             content: [{ type: "text", text: `Budget of ${amount} USDC proposed for job ${jobId}.` }],
@@ -172,13 +186,11 @@ export class AcpBridgeAgent extends McpAgent<Env, AgentState> {
       "acp_fund_escrow",
       "Authorizes the transfer of USDC into the job's escrow contract. Must be called by the Client after budget is set.",
       {
-        jobId: z.string().describe("The unique on-chain ID of the job"),
+        jobId: acpInput.jobId.describe("The unique on-chain ID of the job"),
+        approvalCode: acpInput.approvalCode.describe("One-time operator approval for settlement-sensitive actions"),
       },
-      async ({ jobId }) => {
+      async ({ jobId, approvalCode }) => {
         try {
-          const limitError = this.checkDailyLimit();
-          if (limitError) return limitError;
-
           const agent = await this.getAcpAgent();
           const session = agent.getSession(BASE_SEPOLIA_CHAIN_ID, jobId);
 
@@ -197,6 +209,7 @@ export class AcpBridgeAgent extends McpAgent<Env, AgentState> {
             };
           }
 
+          requireSettlementApproval(this.env, approvalCode, "fund");
           await session.fund();
 
           this.setState({ nonce: this.state.nonce + 1 });
@@ -215,8 +228,8 @@ export class AcpBridgeAgent extends McpAgent<Env, AgentState> {
       "acp_submit_deliverable",
       "Submits a deliverable (URI or hash) to the ACP job. Must be called by the Provider after escrow is funded.",
       {
-        jobId: z.string().describe("The unique on-chain ID of the job"),
-        deliverableUri: z.string().describe("URI or hash of the deliverable"),
+        jobId: acpInput.jobId.describe("The unique on-chain ID of the job"),
+        deliverableUri: acpInput.deliverableUri.describe("URI or hash of the deliverable"),
       },
       async ({ jobId, deliverableUri }) => {
         try {
@@ -256,11 +269,12 @@ export class AcpBridgeAgent extends McpAgent<Env, AgentState> {
       "acp_evaluate_job",
       "Evaluates a submitted deliverable: approve (complete) or reject. Must be called by the Evaluator.",
       {
-        jobId: z.string().describe("The unique on-chain ID of the job"),
+        jobId: acpInput.jobId.describe("The unique on-chain ID of the job"),
         approve: z.boolean().describe("true to complete the job (release escrow), false to reject (refund)"),
-        reason: z.string().describe("Reason for the evaluation decision"),
+        reason: acpInput.evaluationReason.describe("Reason for the evaluation decision"),
+        approvalCode: acpInput.approvalCode.describe("One-time operator approval for settlement-sensitive actions"),
       },
-      async ({ jobId, approve, reason }) => {
+      async ({ jobId, approve, reason, approvalCode }) => {
         try {
           const agent = await this.getAcpAgent();
           const session = agent.getSession(BASE_SEPOLIA_CHAIN_ID, jobId);
@@ -287,6 +301,7 @@ export class AcpBridgeAgent extends McpAgent<Env, AgentState> {
             };
           }
 
+          requireSettlementApproval(this.env, approvalCode, approve ? "complete" : "reject");
           if (approve) {
             await session.complete(reason);
           } else {
@@ -340,33 +355,12 @@ export class AcpBridgeAgent extends McpAgent<Env, AgentState> {
     );
   }
 
-  // ─── Guardrail: daily spending limit (server-side, LLM cannot bypass) ───
-  private checkDailyLimit() {
-    const today = new Date().toISOString().split("T")[0];
-
-    if (this.state.dailyResetAt !== today) {
-      this.setState({ dailySpent: 0, dailyResetAt: today });
-    }
-
-    if (this.state.dailySpent >= DAILY_SPENDING_LIMIT) {
-      return {
-        content: [
-          {
-            type: "text" as const,
-            text: `Daily spending limit of ${DAILY_SPENDING_LIMIT} USDC reached. Try again tomorrow.`,
-          },
-        ],
-        isError: true,
-      };
-    }
-    return null;
-  }
-
   // ─── Error formatting ───
   private formatError(error: unknown) {
-    const message = error instanceof Error ? error.message : String(error);
+    const message = safeErrorMessage(error);
+    console.error("[acp-bridge] operation failed", error);
     return {
-      content: [{ type: "text" as const, text: `Execution failed: ${message}` }],
+      content: [{ type: "text" as const, text: message }],
       isError: true,
     };
   }
