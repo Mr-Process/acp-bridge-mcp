@@ -11,6 +11,7 @@ export type TransactionPolicyEnv = {
   ACP_ACTION_APPROVAL_CODE?: string;
   ACP_ALLOWED_PROVIDER_ADDRESSES?: string;
   ACP_ALLOWED_EVALUATOR_ADDRESSES?: string;
+  ACP_POLICY_VERSION?: string;
 };
 
 export class PolicyViolation extends Error {
@@ -34,6 +35,8 @@ export const acpInput = {
   address: z.string().trim().regex(EVM_ADDRESS, "Expected a 20-byte EVM address."),
   deliverableUri: URI_OR_HASH,
   evaluationReason: HUMAN_REASON,
+  traceId: z.string().trim().regex(/^trc_[A-Za-z0-9_-]{12,128}$/, "Expected a trace ID with the trc_ prefix."),
+  idempotencyKey: z.string().trim().regex(/^[A-Za-z0-9._:@/-]{8,128}$/, "Expected an 8–128 character idempotency key."),
   approvalCode: z.string().trim().min(1).max(512).optional(),
 };
 
